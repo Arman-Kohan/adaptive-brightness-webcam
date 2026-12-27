@@ -24,9 +24,24 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Set release version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release tag must use vMAJOR.MINOR.PATCH."
+          }
+          Set-Content -LiteralPath "release_version.py" -Value "APP_VERSION = `"$version`"" -Encoding ascii
+
       - name: Build executable
         shell: pwsh
         run: .\build.ps1
+
+      - name: Create SHA-256 checksum
+        shell: pwsh
+        run: |
+          $checksum = (Get-FileHash -LiteralPath "dist\AdaptiveBrightnessWebcam.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  AdaptiveBrightnessWebcam.exe" | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding ascii
 
       - name: Package release
         shell: pwsh
@@ -41,3 +56,4 @@ jobs:
           files: |
             dist/AdaptiveBrightnessWebcam.exe
             dist/AdaptiveBrightnessWebcam-Windows.zip
+            dist/SHA256SUMS.txt

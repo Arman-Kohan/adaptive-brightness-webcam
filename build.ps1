@@ -1,18 +1,22 @@
+param(
+    [string]$OutputName = "AdaptiveBrightnessWebcam"
+)
+
 $ErrorActionPreference = "Stop"
 $python = (Get-Command python -ErrorAction Stop).Source
 & $python -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) {
     throw "Dependency installation failed with exit code $LASTEXITCODE."
 }
-& $python -c "import app; app.create_app_icon(256).save('app_icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+& $python -c "import app; app.save_app_icon_ico('app_icon.ico')"
 if ($LASTEXITCODE -ne 0) {
     throw "Application icon generation failed with exit code $LASTEXITCODE."
 }
-& $python -m PyInstaller --noconfirm --clean --onefile --windowed --icon=app_icon.ico --name AdaptiveBrightnessWebcam app.py
+& $python -m PyInstaller --noconfirm --clean --onefile --windowed --icon=app_icon.ico --add-data "assets\app_icon.png;assets" --name $OutputName app.py
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE."
 }
-if (-not (Test-Path "dist\AdaptiveBrightnessWebcam.exe")) {
+if (-not (Test-Path "dist\$OutputName.exe")) {
     throw "Expected executable was not created."
 }
-Write-Host "Build complete: dist\AdaptiveBrightnessWebcam.exe"
+Write-Host "Build complete: dist\$OutputName.exe"

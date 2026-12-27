@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Arman-Kohan/adaptive-brightness-webcam/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-blue" alt="Release v1.1.0"></a>
+  <a href="https://github.com/Arman-Kohan/adaptive-brightness-webcam/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/release-v1.1.1-blue" alt="Release v1.1.1"></a>
   <a href="https://github.com/Arman-Kohan/adaptive-brightness-webcam/actions/workflows/build-check.yml"><img src="https://github.com/Arman-Kohan/adaptive-brightness-webcam/actions/workflows/build-check.yml/badge.svg" alt="Build status"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6" alt="Windows 10 | 11">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python 3.11+">
@@ -25,7 +25,7 @@
 
 ## Download
 
-1. Go to the [**v1.1.0 release**](https://github.com/Arman-Kohan/adaptive-brightness-webcam/releases/tag/v1.1.0).
+1. Go to the [**v1.1.1 release**](https://github.com/Arman-Kohan/adaptive-brightness-webcam/releases/tag/v1.1.1).
 2. Download either:
    - `AdaptiveBrightnessWebcam.exe` — the standalone application, or
    - `AdaptiveBrightnessWebcam-Windows.zip` — the same executable with this README and the app icon.
@@ -33,7 +33,7 @@
 
 > **Windows SmartScreen:** the executable is not code-signed, so Windows may show a warning on first run. Choose **More info → Run anyway**. This is expected for unsigned open-source builds; you can also build the executable yourself from source (see [Development](#development)).
 
-Upgrading from an older version: just replace the old `.exe` with the new one. Your settings are kept (see below). If the new file lives in a different folder and you use *Launch with Windows*, toggle that option off and on once so Windows points at the new location.
+The app checks GitHub Releases on startup. If the Releases API is rate-limited, it falls back to GitHub's public latest-release page. When a newer version is available, choose **Download and install**; the executable is checksum-verified, the current process exits before the file is replaced, and the updated app restarts in the same folder. Only one app instance can run at a time. If it is already running in the background, opening it again brings its existing window forward. Your settings are kept. You can still download releases manually from the page above.
 
 ---
 
@@ -57,8 +57,10 @@ It is made for everyday use: choose your webcam, start automation, and let the a
 - **Brief webcam measurements** — the camera is opened only for each check and released afterward.
 - **Verified brightness control** — tracks requested, applied, and verified brightness separately, with retries when needed.
 - **Smooth adjustments** — filtering and anti-flicker safeguards help prevent distracting brightness changes.
-- **System tray and saved settings** — quick controls, optional launch with Windows, and preferences that survive restarts.
-- **No account, network connection, or telemetry** — the app works locally on your PC.
+- **Verified in-place updates** — checks GitHub Releases, verifies the SHA-256 checksum, then replaces and restarts the same executable.
+- **Windows-matched theme** — the app always follows Windows light/dark appearance.
+- **System tray and saved settings** — quick controls, optional launch with Windows, preferences that survive restarts, and a way to bring a background instance back to the screen.
+- **No account or telemetry** — the app makes a small HTTPS request to GitHub Releases for update checks; camera frames stay on your PC.
 
 ## First run
 
@@ -68,11 +70,15 @@ It is made for everyday use: choose your webcam, start automation, and let the a
 
 Your settings are saved automatically to `%APPDATA%\Adaptive Brightness Webcam\settings.json` and restored on the next launch — including after a Windows restart. Corrupted or outdated settings files are handled gracefully: invalid values fall back to defaults field by field, and your valid choices are never overwritten at startup.
 
+## Keyboard access
+
+Use **Tab** to move between controls, **Enter** or **Space** to activate a focused button, and **Page Up/Page Down** to scroll. Shortcuts: **Ctrl+Shift+Space** toggles automation, **Ctrl+Shift+T** tests the camera, and **Ctrl+Alt+1–6** selects a camera.
+
 ## How it works
 
 Each measurement cycle:
 
-1. Opens the webcam and discards the first frames while auto-exposure settles, so an unstabilized sensor is never trusted.
+1. Opens the webcam, requests automatic exposure when the camera supports it, and discards the first frames while the sensor settles.
 2. Captures 5 frames and summarizes each with robust statistics (median, percentiles, highlights, dark fraction) that resist glare and outliers.
 3. Compensates for camera auto-exposure changes, then converts the ambient estimate to a target brightness with the calibration curve.
 4. Applies bounded scene compensation for high-contrast rooms (for example, a bright window behind a darker desk).
@@ -115,6 +121,7 @@ In Smart Adaptive mode every proposed brightness also passes `BrightnessChangeGa
 - Moderate changes need 2 consecutive confirming samples.
 - Successive changes are rate-limited (20 s) and step-limited (20 points).
 - Large changes (≥ 12 points, e.g. lights switched on) apply immediately.
+- Each accepted change then fades in through verified updates of at most 2 percentage points, with a short pause between them.
 </details>
 
 ### Windows brightness control and verification
@@ -172,7 +179,7 @@ Settings live in `%APPDATA%\Adaptive Brightness Webcam\settings.json`. If the fi
 
 ## Diagnostics and logs
 
-- **Log file:** `%USERPROFILE%\.adaptive-brightness-webcam.log` — includes sampling decisions and one structured `brightness_apply` line per brightness attempt (target, previous value, method, attempt number, API status, readback, final result).
+- **Log file:** `%USERPROFILE%\.adaptive-brightness-webcam.log` — includes sampling decisions and one structured `brightness_apply` line per brightness attempt (target, previous value, method, attempt number, API status, readback, final result). The active log is capped at 5 MiB, with up to three rotated archives.
 - **Hardware diagnostic:** from a source checkout, run:
 
   ```powershell
@@ -184,9 +191,10 @@ Settings live in `%APPDATA%\Adaptive Brightness Webcam\settings.json`. If the fi
 
 ## Privacy and camera behavior
 
-- Frames are analyzed **in memory only**. No image or video is ever saved, uploaded, or sent over the network. The app makes no network connections at all.
+- Frames are analyzed **in memory only**. No image or video is ever saved, uploaded, or sent over the network.
 - The webcam is opened only for the brief measurement cycle (well under a second of capture plus warm-up) and released immediately afterward. Between checks the camera is fully off.
 - **The camera LED lights during capture because of hardware design**: on virtually all laptops the indicator is wired to the sensor's power as a privacy feature. The app neither can nor tries to disable it — the short, infrequent activations in Smart Adaptive mode are how it stays unobtrusive.
+- The app collects no analytics or telemetry. Its only network requests are HTTPS requests to public GitHub Releases for update checks and, when you choose to update, verified downloads.
 
 ## Development
 
@@ -199,7 +207,7 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Run the test suite (127 tests):
+Run the test suite (152 tests):
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
@@ -220,6 +228,8 @@ An optional Inno Setup script (`installer.iss`) is included if you prefer a trad
 | `app.py` | GUI, system tray, background worker, event flow |
 | `adaptive_brightness.py` | Engine: sampling, calibration, controller, scheduler, gate, camera session, verified brightness application |
 | `app_config.py` | Persistent settings (`%APPDATA%`) with validation and graceful recovery |
+| `app_updates.py` | Release discovery, checksum-verified downloads, and safe in-place updates |
+| `release_version.py` | Application version used by the UI and updater |
 | `brightness_diagnostic.py` | On-hardware brightness verification tool |
 | `build.ps1` | PyInstaller build (one-file, windowed, icon) |
 | `tests/` | Unit and integration tests for the engine, GUI logic, scheduling, calibration pipeline, and brightness application |

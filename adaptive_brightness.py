@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import subprocess
 import threading
@@ -16,13 +17,22 @@ import numpy as np
 
 BRIGHTNESS_GUID = "aded5e82-b909-4619-9949-f5d71dac0bcb"
 MEASUREMENT_SAMPLE_COUNT = 5
+BRIGHTNESS_RAMP_MAX_STEP = 2
+BRIGHTNESS_RAMP_DELAY = 0.12
 LOG_FILE = Path.home() / ".adaptive-brightness-webcam.log"
 DEFAULT_FIXED_INTERVAL = 120.0
 
 logging.basicConfig(
-    filename=LOG_FILE,
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[
+        RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+    ],
 )
 
 
@@ -81,7 +91,6 @@ class BrightnessConfig:
     illuminated_scene_median_end: float = 137.0
     dim_scene_highlight_ratio: float = 0.05
     dim_scene_boost: float = 60.0
-    sunset_trend_penalty: float = 20.0
 
 
 DEFAULT_BRIGHTNESS_CONFIG = BrightnessConfig()
@@ -853,10 +862,11 @@ def ramp_brightness(start: int, end: int, cancel_check=None) -> bool:
     """
     Smoothly move brightness from start to end through the applier.
 
-    At most a handful of intermediate steps are used (each step is a
-    verified WMI call now, not a cheap powercfg spawn). Returns True
-    when the end target was applied, False when cancelled, superseded
-    by a newer request, or when application failed.
+    Each verified WMI update changes brightness by at most two points,
+    with a short pause between updates so the panel does not visibly
+    jump through coarse intermediate levels. Returns True when the end
+    target was applied, False when cancelled, superseded by a newer
+    request, or when application failed.
     """
     start = int(start)
     end = int(end)
@@ -864,7 +874,10 @@ def ramp_brightness(start: int, end: int, cancel_check=None) -> bool:
         return True
     generation = note_brightness_request(end)
     distance = abs(end - start)
-    steps = max(1, min(5, (distance + 4) // 5))
+    steps = max(
+        1,
+        (distance + BRIGHTNESS_RAMP_MAX_STEP - 1) // BRIGHTNESS_RAMP_MAX_STEP,
+    )
     values = []
     for index in range(1, steps + 1):
         value = round(start + (end - start) * index / steps)
@@ -872,12 +885,14 @@ def ramp_brightness(start: int, end: int, cancel_check=None) -> bool:
             values.append(value)
     if values[-1] != end:
         values.append(end)
-    for value in values:
+    for index, value in enumerate(values):
         if cancel_check is not None and cancel_check():
             return False
         result = apply_brightness(value, generation=generation)
         if not result.ok:
             return False
+        if index + 1 < len(values):
+            time.sleep(BRIGHTNESS_RAMP_DELAY)
     return True
 
 
@@ -932,6 +947,44 @@ def _camera_properties(camera) -> CameraProperties:
         auto_white_balance=read(cv2.CAP_PROP_AUTO_WB),
         white_balance=read(cv2.CAP_PROP_WB_TEMPERATURE),
     )
+
+
+def _request_camera_auto_exposure(camera, index: int) -> None:
+    """Request DirectShow auto exposure before discarding warm-up frames."""
+    property_id = getattr(cv2, "CAP_PROP_AUTO_EXPOSURE", None)
+    if property_id is None:
+        logging.warning("Camera %s does not expose auto-exposure control", index)
+        return
+
+    try:
+        current = float(camera.get(property_id))
+        if math.isfinite(current) and current >= 0.5:
+            return
+        accepted = bool(camera.set(property_id, 0.75))
+        actual = float(camera.get(property_id))
+    except Exception:
+        logging.warning(
+            "Camera %s auto-exposure could not be queried or enabled",
+            index,
+            exc_info=True,
+        )
+        return
+
+    if math.isfinite(actual) and actual >= 0.5:
+        logging.info("Camera %s auto exposure enabled", index)
+    elif accepted:
+        logging.warning(
+            "Camera %s accepted auto-exposure request but could not verify it "
+            "(reported mode=%s)",
+            index,
+            actual,
+        )
+    else:
+        logging.warning(
+            "Camera %s did not enable auto exposure (reported mode=%s)",
+            index,
+            actual,
+        )
 
 
 def value_to_brightness(
@@ -1017,8 +1070,6 @@ class BrightnessController:
         self.config = config
         self.filtered_ambient: float | None = None
         self.target_brightness: int | None = None
-        self.previous_raw_ambient: float | None = None
-        self.sunset_rising_steps = 0
         self.last_effective_ambient: float | None = None
         self.last_dim_scene = False
         self.last_scene_boost = 0.0
@@ -1135,30 +1186,22 @@ class BrightnessController:
             and measurement.p50 <= self.config.dim_scene_median
             and measurement.highlight_ratio <= self.config.dim_scene_highlight_ratio
         )
-        if dim_scene != self.last_dim_scene:
-            self.sunset_rising_steps = 0
         if dim_scene:
-            if (
-                self.previous_raw_ambient is not None
-                and raw_value > self.previous_raw_ambient + self.config.ambient_deadband
-            ):
-                self.sunset_rising_steps += 1
             dim_boost = self.config.dim_scene_boost * _clamp(
                 (self.config.dim_scene_lower_quartile - lower_quartile)
                 / self.config.dim_scene_lower_quartile,
                 0.0,
                 1.0,
             )
-            self.last_trend_penalty = (
-                self.sunset_rising_steps * self.config.sunset_trend_penalty
-            )
-            value += dim_boost - self.last_trend_penalty
+            # A trend from earlier samples must not cancel today's
+            # dim-scene compensation; the downstream brightness ceiling
+            # already bounds the total uplift for comfort.
+            self.last_trend_penalty = 0.0
+            value += dim_boost
         else:
-            self.sunset_rising_steps = 0
             self.last_trend_penalty = 0.0
         scene_transition = self.last_dim_scene and not dim_scene
         self.last_dim_scene = dim_scene
-        self.previous_raw_ambient = float(raw_value)
         # Comfort ceiling, applied downstream of EVERY ambient-domain
         # modifier (scene boost, dim-scene boost and trend penalty;
         # exposure compensation is already inside the measured value).
@@ -1361,7 +1404,7 @@ class CameraSession:
     and keeps the session open.
     """
 
-    WARMUP_FRAMES = 8
+    WARMUP_FRAMES = 12
     REOPEN_COOLDOWN = 10.0
 
     def __init__(
@@ -1420,6 +1463,7 @@ class CameraSession:
 
         self._camera = camera
         self.open_count += 1
+        _request_camera_auto_exposure(camera, self.index)
         if self.read_timeout is not None and self.read_timeout > 0.0:
             try:
                 timeout_property = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)

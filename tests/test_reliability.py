@@ -56,6 +56,33 @@ class BrightnessEngineTests(unittest.TestCase):
         self.assertGreaterEqual(engine.value_to_brightness(bright_room), 60)
         self.assertLessEqual(engine.value_to_brightness(bright_room), 70)
 
+    def test_camera_auto_exposure_is_requested_when_not_reported_as_active(self):
+        class Camera:
+            def __init__(self):
+                self.auto_exposure = -1.0
+                self.set_calls = []
+
+            def get(self, property_id):
+                self.assert_property(property_id)
+                return self.auto_exposure
+
+            def set(self, property_id, value):
+                self.assert_property(property_id)
+                self.set_calls.append(value)
+                self.auto_exposure = value
+                return True
+
+            @staticmethod
+            def assert_property(property_id):
+                if property_id != engine.cv2.CAP_PROP_AUTO_EXPOSURE:
+                    raise AssertionError(f"Unexpected camera property: {property_id}")
+
+        camera = Camera()
+        engine._request_camera_auto_exposure(camera, 0)
+
+        self.assertEqual(camera.set_calls, [0.75])
+        self.assertEqual(camera.auto_exposure, 0.75)
+
     def test_environment_observations_use_scene_context_without_changing_dark_anchor(self):
         dark_room = engine.AmbientMeasurement(
             value=139.6, p50=139.6, p75=145.0, p90=157.0,
@@ -131,7 +158,7 @@ class BrightnessEngineTests(unittest.TestCase):
         self.assertIn("WmiSetBrightness", script)
         self.assertIn("Brightness = [byte]52", script)
 
-    def test_dim_sunset_scene_limits_boost_and_interpolates_downward(self):
+    def test_dim_scene_trend_does_not_dim_as_measured_light_rises(self):
         sunset = [
             engine.AmbientMeasurement(148.0, 123.0, 164.0, 208.0, 85.0, 0.011, 92.0),
             engine.AmbientMeasurement(152.6, 125.0, 173.0, 213.0, 88.0, 0.026, 94.0),
@@ -142,8 +169,59 @@ class BrightnessEngineTests(unittest.TestCase):
         self.assertLessEqual(targets[0], 60)
         self.assertLessEqual(targets[1], 59)
         self.assertLessEqual(targets[2], 56)
-        self.assertGreaterEqual(targets[0], targets[1])
-        self.assertGreaterEqual(targets[1], targets[2])
+        self.assertLessEqual(targets[0], targets[1])
+        self.assertLessEqual(targets[1], targets[2])
+        self.assertEqual(controller.last_trend_penalty, 0.0)
+
+    def test_long_dim_scene_brightening_cannot_accumulate_a_negative_target(self):
+        controller = engine.BrightnessController()
+        measurements = []
+        for index in range(10):
+            p75 = 140.0 + index * 10.0
+            p90 = min(p75 + 40.0, 255.0)
+            measurements.append(
+                engine.AmbientMeasurement(
+                    value=0.55 * 110.0 + 0.30 * p75 + 0.15 * p90,
+                    p50=110.0,
+                    p75=p75,
+                    p90=p90,
+                    scene_spread=p90 - 110.0,
+                    highlight_ratio=0.01,
+                    lower_quartile=90.0,
+                )
+            )
+
+        targets = [controller.update(item) for item in measurements]
+
+        self.assertGreater(targets[-1], engine.DEFAULT_BRIGHTNESS_CONFIG.brightness_min)
+        self.assertGreaterEqual(
+            controller.last_effective_ambient,
+            measurements[-1].value - 2.0,
+        )
+        self.assertEqual(controller.last_trend_penalty, 0.0)
+
+    def test_dim_scene_compensation_is_not_canceled_by_stale_rising_trend(self):
+        controller = engine.BrightnessController()
+        for value in (80.0, 100.0, 120.0, 140.0):
+            controller.update(
+                engine.AmbientMeasurement(
+                    value, 60.0, 120.0, 180.0, 120.0, 0.01, 20.0
+                )
+            )
+
+        current = engine.AmbientMeasurement(
+            60.0, 50.0, 90.0, 140.0, 90.0, 0.01, 20.0
+        )
+        controller.update(current)
+        effective_after_trend = controller.last_effective_ambient
+        fresh_controller = engine.BrightnessController()
+        fresh_controller.update(current)
+
+        self.assertEqual(controller.last_trend_penalty, 0.0)
+        self.assertEqual(
+            effective_after_trend,
+            fresh_controller.last_effective_ambient,
+        )
 
     def test_illuminated_sunset_scene_is_distinct_from_dim_sunset_scene(self):
         dim = [
@@ -161,7 +239,7 @@ class BrightnessEngineTests(unittest.TestCase):
         self.assertFalse(illuminated_controller.last_dim_scene)
         self.assertLessEqual(dim_target, 56)
         self.assertGreaterEqual(illuminated_target, 50)
-        self.assertGreater(illuminated_target, dim_target)
+        self.assertLessEqual(abs(illuminated_target - dim_target), 3)
 
     def test_lights_on_transition_resets_dim_scene_history(self):
         controller = engine.BrightnessController()
@@ -175,12 +253,16 @@ class BrightnessEngineTests(unittest.TestCase):
         controller.update(dim)
         target = controller.update(illuminated)
         self.assertFalse(controller.last_dim_scene)
-        self.assertEqual(controller.sunset_rising_steps, 0)
         self.assertEqual(controller.last_trend_penalty, 0.0)
         self.assertGreaterEqual(target, 53)
 
     def test_sample_camera_uses_five_measurements_and_median(self):
-        frames = [(True, self.ValidFrame()) for _ in range(13)]
+        frames = [
+            (True, self.ValidFrame())
+            for _ in range(
+                engine.CameraSession.WARMUP_FRAMES + engine.MEASUREMENT_SAMPLE_COUNT
+            )
+        ]
         measurements = iter([100.0, 100.0, 12.0, 100.0, 100.0])
         camera = self.make_camera(frames)
         with mock.patch.object(engine.cv2, "VideoCapture", return_value=camera), \
@@ -195,11 +277,19 @@ class BrightnessEngineTests(unittest.TestCase):
             result = engine.sample_camera(0)
 
         self.assertEqual(result, 100.0)
-        self.assertEqual(camera.read_count, 8 + engine.MEASUREMENT_SAMPLE_COUNT)
+        self.assertEqual(
+            camera.read_count,
+            engine.CameraSession.WARMUP_FRAMES + engine.MEASUREMENT_SAMPLE_COUNT,
+        )
 
     def test_sample_camera_preserves_stable_response_and_maps_real_change(self):
         def sample(measurements):
-            frames = [(True, self.ValidFrame()) for _ in range(8 + len(measurements))]
+            frames = [
+                (True, self.ValidFrame())
+                for _ in range(
+                    engine.CameraSession.WARMUP_FRAMES + len(measurements)
+                )
+            ]
             measurements = iter(measurements)
             camera = self.make_camera(frames)
             with mock.patch.object(engine.cv2, "VideoCapture", return_value=camera), \
@@ -265,7 +355,12 @@ class BrightnessEngineTests(unittest.TestCase):
 
     def test_sample_camera_uses_median_for_noisy_measurements(self):
         measurements = iter([45.0, 130.0, 52.0, 49.0, 180.0])
-        frames = [(True, self.ValidFrame()) for _ in range(8 + engine.MEASUREMENT_SAMPLE_COUNT)]
+        frames = [
+            (True, self.ValidFrame())
+            for _ in range(
+                engine.CameraSession.WARMUP_FRAMES + engine.MEASUREMENT_SAMPLE_COUNT
+            )
+        ]
         camera = self.make_camera(frames)
 
         with mock.patch.object(engine.cv2, "VideoCapture", return_value=camera), \
@@ -293,7 +388,7 @@ class BrightnessEngineTests(unittest.TestCase):
         self.assertEqual(camera.read_count, 0)
 
     def test_sample_camera_returns_none_for_failed_or_invalid_reads(self):
-        frames = [(False, self.ValidFrame())] * 8 + [
+        frames = [(False, self.ValidFrame())] * engine.CameraSession.WARMUP_FRAMES + [
             (False, self.ValidFrame()),
             (True, None),
             (True, self.ValidFrame()),
@@ -337,11 +432,16 @@ class BrightnessEngineTests(unittest.TestCase):
 
     def test_ramp_reports_completion(self):
         ok = engine.BrightnessApplicationResult(53, "verified", 53, 1, "wmi")
-        with mock.patch.object(engine, "apply_brightness", return_value=ok) as apply:
+        with mock.patch.object(engine, "apply_brightness", return_value=ok) as apply, \
+             mock.patch.object(engine.time, "sleep") as sleep:
             completed = engine.ramp_brightness(50, 53)
 
         self.assertTrue(completed)
-        self.assertEqual([call.args[0] for call in apply.call_args_list], [53])
+        self.assertEqual(
+            [call.args[0] for call in apply.call_args_list],
+            [52, 53],
+        )
+        sleep.assert_called_once_with(engine.BRIGHTNESS_RAMP_DELAY)
 
     def test_powercfg_fallback_preserves_command_order_and_arguments(self):
         with mock.patch.object(engine.subprocess, "run") as run:

@@ -38,7 +38,6 @@ CONFIG_VERSION = 2
 FIXED_INTERVAL_MODE = "Fixed Interval"
 SMART_ADAPTIVE_MODE = "Smart Adaptive"
 SAMPLING_MODES = (FIXED_INTERVAL_MODE, SMART_ADAPTIVE_MODE)
-THEME_MODES = ("Auto", "Windows")
 
 DEFAULT_CAMERA_INDEX = 0
 DEFAULT_FIXED_INTERVAL = 120.0
@@ -70,7 +69,6 @@ class AppSettings:
     camera_index: int = DEFAULT_CAMERA_INDEX
     sampling_mode: str = SMART_ADAPTIVE_MODE
     fixed_interval: float = DEFAULT_FIXED_INTERVAL
-    theme_mode: str = "Windows"
     close_to_tray: bool = True
 
 
@@ -97,13 +95,11 @@ def settings_from_dict(data: object) -> AppSettings:
     if not isinstance(data, dict):
         return AppSettings()
     mode = data.get("sampling_mode")
-    theme = data.get("theme_mode")
     close_to_tray = data.get("close_to_tray")
     return AppSettings(
         camera_index=_clean_camera_index(data.get("camera_index")),
         sampling_mode=mode if mode in SAMPLING_MODES else SMART_ADAPTIVE_MODE,
         fixed_interval=_clean_fixed_interval(data.get("fixed_interval")),
-        theme_mode=theme if theme in THEME_MODES else "Windows",
         close_to_tray=close_to_tray if isinstance(close_to_tray, bool) else True,
     )
 
