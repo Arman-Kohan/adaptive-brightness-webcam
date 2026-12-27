@@ -33,7 +33,7 @@
 
 > **Windows SmartScreen:** the executable is not code-signed, so Windows may show a warning on first run. Choose **More info → Run anyway**. This is expected for unsigned open-source builds; you can also build the executable yourself from source (see [Development](#development)).
 
-The app checks GitHub Releases on startup. If the Releases API is rate-limited, it falls back to GitHub's public latest-release page. When a newer version is available, choose **Download and install**; the executable is checksum-verified, the current process exits before the file is replaced, and the updated app restarts in the same folder. Only one app instance can run at a time. Your settings are kept. You can still download releases manually from the page above.
+The app checks GitHub Releases on startup. If the Releases API is rate-limited, it falls back to GitHub's public latest-release page. When a newer version is available, choose **Download and install**; the executable is checksum-verified, the current process exits before the file is replaced, and the updated app restarts in the same folder. Only one app instance can run at a time. If it is already running in the background, opening it again brings its existing window forward. Your settings are kept. You can still download releases manually from the page above.
 
 ---
 
@@ -59,7 +59,7 @@ It is made for everyday use: choose your webcam, start automation, and let the a
 - **Smooth adjustments** — filtering and anti-flicker safeguards help prevent distracting brightness changes.
 - **Verified in-place updates** — checks GitHub Releases, verifies the SHA-256 checksum, then replaces and restarts the same executable.
 - **Windows-matched theme** — the app always follows Windows light/dark appearance.
-- **System tray and saved settings** — quick controls, optional launch with Windows, and preferences that survive restarts.
+- **System tray and saved settings** — quick controls, optional launch with Windows, preferences that survive restarts, and a way to bring a background instance back to the screen.
 - **No account or telemetry** — the app makes a small HTTPS request to GitHub Releases for update checks; camera frames stay on your PC.
 
 ## First run
@@ -191,9 +191,10 @@ Settings live in `%APPDATA%\Adaptive Brightness Webcam\settings.json`. If the fi
 
 ## Privacy and camera behavior
 
-- Frames are analyzed **in memory only**. No image or video is ever saved, uploaded, or sent over the network. The app makes no network connections at all.
+- Frames are analyzed **in memory only**. No image or video is ever saved, uploaded, or sent over the network.
 - The webcam is opened only for the brief measurement cycle (well under a second of capture plus warm-up) and released immediately afterward. Between checks the camera is fully off.
 - **The camera LED lights during capture because of hardware design**: on virtually all laptops the indicator is wired to the sensor's power as a privacy feature. The app neither can nor tries to disable it — the short, infrequent activations in Smart Adaptive mode are how it stays unobtrusive.
+- The app collects no analytics or telemetry. Its only network requests are HTTPS requests to public GitHub Releases for update checks and, when you choose to update, verified downloads.
 
 ## Development
 
@@ -206,7 +207,7 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Run the test suite (128 tests):
+Run the test suite (152 tests):
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
@@ -227,6 +228,8 @@ An optional Inno Setup script (`installer.iss`) is included if you prefer a trad
 | `app.py` | GUI, system tray, background worker, event flow |
 | `adaptive_brightness.py` | Engine: sampling, calibration, controller, scheduler, gate, camera session, verified brightness application |
 | `app_config.py` | Persistent settings (`%APPDATA%`) with validation and graceful recovery |
+| `app_updates.py` | Release discovery, checksum-verified downloads, and safe in-place updates |
+| `release_version.py` | Application version used by the UI and updater |
 | `brightness_diagnostic.py` | On-hardware brightness verification tool |
 | `build.ps1` | PyInstaller build (one-file, windowed, icon) |
 | `tests/` | Unit and integration tests for the engine, GUI logic, scheduling, calibration pipeline, and brightness application |
