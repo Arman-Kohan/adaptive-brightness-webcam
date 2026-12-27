@@ -107,10 +107,13 @@ class ConfigPersistenceTests(unittest.TestCase):
             camera_index=2,
             sampling_mode=self.app_config.FIXED_INTERVAL_MODE,
             fixed_interval=180.0,
-            theme_mode="Auto",
             close_to_tray=False,
         )
         self.assertTrue(self.app_config.save_settings(saved, self.path))
+        self.assertNotIn(
+            "theme_mode",
+            json.loads(self.path.read_text(encoding="utf-8")),
+        )
         loaded = self.app_config.load_settings(self.path)
         self.assertEqual(loaded, saved)
 
@@ -159,11 +162,12 @@ class ConfigPersistenceTests(unittest.TestCase):
                 "camera_index": -4,
                 "sampling_mode": "Banana",
                 "fixed_interval": "abc",
-                "theme_mode": "Neon",
+                "theme_mode": "Auto",
                 "close_to_tray": "yes",
             }
         )
         self.assertEqual(settings, self.app_config.AppSettings())
+        self.assertFalse(hasattr(settings, "theme_mode"))
 
     def test_partially_valid_file_keeps_valid_fields(self):
         settings = self.app_config.settings_from_dict(
@@ -194,6 +198,324 @@ class ConfigPersistenceTests(unittest.TestCase):
         path = self.app_config.default_config_path()
         self.assertEqual(path.name, "settings.json")
         self.assertEqual(path.parent.name, "Adaptive Brightness Webcam")
+
+
+class AppAppearanceTests(unittest.TestCase):
+    def test_responsive_text_wrap_respects_container_width(self):
+        import app
+
+        self.assertEqual(app._responsive_wraplength(300, 520), 288)
+        self.assertEqual(app._responsive_wraplength(900, 520), 520)
+        self.assertEqual(app._responsive_wraplength(120, 320), 108)
+
+    def test_responsive_wrapped_label_grows_for_multiple_lines(self):
+        import app
+
+        class FakeTkLabel:
+            def winfo_reqheight(self):
+                return 70
+
+        class FakeLabel:
+            def __init__(self):
+                self.options = {
+                    "wraplength": 520,
+                    "height": 28,
+                    "anchor": "center",
+                    "justify": "center",
+                }
+                self._label = FakeTkLabel()
+                self.configure_count = 0
+
+            def bind(self, _sequence, callback, **_kwargs):
+                self.configure_callback = callback
+
+            def after_idle(self, callback):
+                callback()
+
+            def winfo_width(self):
+                return 600
+
+            def _reverse_widget_scaling(self, value):
+                return value // 2
+
+            def cget(self, option):
+                return self.options[option]
+
+            def configure(self, **kwargs):
+                self.configure_count += 1
+                self.options.update(kwargs)
+
+        label = FakeLabel()
+        app.BrightnessApp._fit_label_wrap(object(), label, 520)
+
+        self.assertEqual(label.options["wraplength"], 288)
+        self.assertEqual(label.options["height"], 35)
+        self.assertEqual(label.options["anchor"], "w")
+        self.assertEqual(label.options["justify"], "left")
+        configure_count = label.configure_count
+        label.configure_callback(type("Event", (), {"width": 50})())
+        self.assertEqual(label.configure_count, configure_count)
+
+    def test_metric_card_wraps_values_above_a_separate_unit_line(self):
+        import app
+
+        class FakeTkLabel:
+            def winfo_reqheight(self):
+                return 70
+
+        class FakeFrame:
+            def __init__(self):
+                self.children = []
+
+            def pack(self, **kwargs):
+                self.pack_options = kwargs
+
+        class FakeLabel:
+            def __init__(self, master, **options):
+                self.master = master
+                self.options = options
+                self._label = FakeTkLabel()
+
+            def pack(self, **kwargs):
+                self.pack_options = kwargs
+                self.master.children.append(self)
+
+            def bind(self, *_args, **_kwargs):
+                pass
+
+            def after_idle(self, callback):
+                callback()
+
+            def winfo_width(self):
+                return 600
+
+            def _reverse_widget_scaling(self, value):
+                return value // 2
+
+            def cget(self, option):
+                return self.options.get(option, 28)
+
+            def configure(self, **kwargs):
+                self.options.update(kwargs)
+
+        class FakeApp:
+            def make_frame(self, *_args, **_kwargs):
+                return FakeFrame()
+
+            def _fit_label_wrap(self, label, maximum):
+                return app.BrightnessApp._fit_label_wrap(self, label, maximum)
+
+        with mock.patch.object(app, "SurfaceLabel", FakeLabel):
+            app_instance = FakeApp()
+            inner = app.BrightnessApp.metric_card(
+                app_instance, object(), "Metric", object(), "units"
+            )
+
+        _, value_label, unit_label = inner.children
+        self.assertEqual(value_label.options["wraplength"], 288)
+        self.assertEqual(value_label.options["height"], 35)
+        self.assertEqual(value_label.pack_options["fill"], "x")
+        self.assertEqual(unit_label.pack_options["anchor"], "w")
+
+    def test_surface_color_skips_transparent_wrappers(self):
+        import app
+
+        class FakeWidget:
+            def __init__(self, color, master=None):
+                self.color = color
+                self.master = master
+
+            def cget(self, name):
+                self.asserted_name = name
+                return self.color
+
+        page = FakeWidget(app.APP_BG)
+        card = FakeWidget(app.CARD_BG, page)
+        wrapper = FakeWidget("transparent", card)
+
+        self.assertEqual(app._surface_color_for(wrapper), app.CARD_BG)
+
+    def test_keyboard_activatable_control_binds_enter_and_space(self):
+        import app
+
+        class FakeControl:
+            def __init__(self):
+                self.configured = {}
+                self.bindings = {}
+                self.activations = 0
+
+            def configure(self, **kwargs):
+                self.configured.update(kwargs)
+
+            def bind(self, sequence, callback, add=None):
+                self.bindings[sequence] = (callback, add)
+
+            def invoke(self):
+                self.activations += 1
+
+        control = FakeControl()
+        app.BrightnessApp._make_keyboard_activatable(object(), control)
+
+        self.assertEqual(control.configured, {"takefocus": 1})
+        for key in ("<Return>", "<space>"):
+            callback, add = control.bindings[key]
+            self.assertEqual(add, "+")
+            self.assertEqual(callback(None), "break")
+        self.assertEqual(control.activations, 2)
+
+    def test_keyboard_shortcuts_do_not_intercept_interval_editing(self):
+        import app
+
+        class FakeApp:
+            interval_entry = object()
+
+        class Event:
+            def __init__(self, widget):
+                self.widget = widget
+
+        called = []
+        instance = FakeApp()
+        self.assertIsNone(
+            app.BrightnessApp._dispatch_shortcut(
+                instance,
+                Event(instance.interval_entry),
+                lambda: called.append(True),
+            )
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(
+            app.BrightnessApp._dispatch_shortcut(
+                instance,
+                Event(object()),
+                lambda: called.append(True),
+            ),
+            "break",
+        )
+        self.assertEqual(called, [True])
+
+    def test_quit_does_not_change_saved_close_to_tray_preference(self):
+        import app
+
+        class FakeVariable:
+            def get(self):
+                return True
+
+        class FakeStopEvent:
+            def __init__(self):
+                self.is_set = False
+
+            def set(self):
+                self.is_set = True
+
+        class FakeApp:
+            close_to_tray_var = FakeVariable()
+            tray_icon = object()
+            stop_event = FakeStopEvent()
+            worker_generation = 0
+            is_running = True
+            worker_thread = None
+
+            def _persist_settings(self):
+                self.persisted_close_to_tray = self.close_to_tray_var.get()
+
+            def _finish_close(self):
+                self.finished = True
+
+            def on_close(self, force=False):
+                app.BrightnessApp.on_close(self, force=force)
+
+        instance = FakeApp()
+        app.BrightnessApp.quit_app(instance)
+
+        self.assertTrue(instance.persisted_close_to_tray)
+        self.assertTrue(instance.close_to_tray_var.get())
+        self.assertTrue(instance.stop_event.is_set)
+        self.assertTrue(instance.finished)
+
+    def test_icon_uses_the_supplied_high_resolution_asset(self):
+        import app
+
+        icon = app.create_app_icon(32)
+        self.assertEqual(icon.size, (32, 32))
+        self.assertEqual(icon.mode, "RGBA")
+
+    def test_icon_crops_empty_margin_for_taskbar_sizes(self):
+        import app
+
+        icon = app.create_app_icon(64)
+        visible = icon.getchannel("A").point(
+            lambda alpha: 255 if alpha >= 16 else 0
+        )
+        bounds = visible.getbbox()
+        self.assertIsNotNone(bounds)
+        left, top, right, bottom = bounds
+        self.assertGreaterEqual((right - left) / icon.width, 0.9)
+        self.assertGreaterEqual((bottom - top) / icon.height, 0.9)
+
+    def test_taskbar_icon_frames_use_native_resampling_at_all_dpi_sizes(self):
+        import app
+        from PIL import Image
+
+        master = app._get_icon_master()
+        unsharpened = master.resize((32, 32), app.LANCZOS)
+        self.assertEqual(app.create_app_icon(32).tobytes(), unsharpened.tobytes())
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "taskbar.ico"
+            app.save_app_icon_ico(path)
+
+            with Image.open(path) as icon:
+                self.assertEqual(
+                    icon.ico.sizes(),
+                    {(size, size) for size in app.APP_ICON_SIZES},
+                )
+                frame = icon.ico.getimage((32, 32)).convert("RGBA")
+
+        self.assertEqual(frame.tobytes(), app.create_app_icon(32).tobytes())
+
+    def test_window_prefers_high_resolution_photo_icons_even_when_ico_loads(self):
+        import app
+
+        class FakeWindow:
+            def __init__(self):
+                self._icon_path = "app.ico"
+                self._icon_fallback_images = []
+                self.iconbitmap_calls = []
+                self.iconphoto_calls = []
+
+            def update_idletasks(self):
+                pass
+
+            def iconbitmap(self, *args, **kwargs):
+                self.iconbitmap_calls.append((args, kwargs))
+
+            def iconphoto(self, *args):
+                self.iconphoto_calls.append(args)
+
+        window = FakeWindow()
+        with (
+            mock.patch.object(
+                app.ImageTk,
+                "PhotoImage",
+                side_effect=lambda image: image.size,
+            ),
+            mock.patch.object(app, "create_app_icon", wraps=app.create_app_icon) as create,
+        ):
+            app.BrightnessApp._apply_window_icon(window)
+
+        self.assertEqual(len(window.iconbitmap_calls), 2)
+        self.assertEqual(len(window.iconphoto_calls), 1)
+        self.assertEqual(
+            window.iconphoto_calls[0],
+            (True, *((size, size) for size in app.APP_ICON_SIZES)),
+        )
+        self.assertEqual(create.call_count, len(app.APP_ICON_SIZES))
+
+    def test_theme_detection_uses_windows_theme_without_user_mode(self):
+        import app
+
+        with mock.patch.object(app, "get_windows_theme", return_value="dark"):
+            self.assertEqual(app.BrightnessApp.detect_theme(object()), "dark")
 
 
 class FakeClock:
@@ -254,8 +576,11 @@ class CameraSessionTests(unittest.TestCase):
             self.assertEqual(results, [100.0, 100.0, 100.0])
             self.assertEqual(capture.call_count, 1)
             self.assertEqual(session.open_count, 1)
-            # Warm-up happens only on the single open: 8 + 5 + 5 + 5.
-            self.assertEqual(camera.read_count, 8 + 5 * 3)
+            # Warm-up happens only on the single open.
+            self.assertEqual(
+                camera.read_count,
+                engine.CameraSession.WARMUP_FRAMES + 5 * 3,
+            )
             self.assertEqual(camera.release_count, 0)
             session.close()
             self.assertEqual(camera.release_count, 1)
@@ -704,7 +1029,9 @@ class IntermittentCaptureTests(unittest.TestCase):
         self.assertEqual(measure.call_count, engine.MEASUREMENT_SAMPLE_COUNT)
 
     def test_mid_cycle_failure_still_releases_camera(self):
-        created, factory = self.make_factory(fail_after=8)
+        created, factory = self.make_factory(
+            fail_after=engine.CameraSession.WARMUP_FRAMES
+        )
         with mock.patch.object(
             engine.cv2, "VideoCapture", side_effect=lambda *_a, **_k: factory()
         ), mock.patch.object(

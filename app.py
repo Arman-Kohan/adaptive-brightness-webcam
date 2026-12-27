@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import logging
 import math
 import os
 import queue
+import struct
 import sys
 import tempfile
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
+import webbrowser
 
 try:
-    from PIL import Image, ImageDraw, ImageTk
+    from PIL import Image, ImageTk
 except ImportError as exc:
     raise SystemExit("Pillow is required: pip install pillow") from exc
 
@@ -26,6 +29,8 @@ except ImportError:
 import customtkinter as ctk
 import adaptive_brightness as engine
 import app_config
+import app_updates
+from release_version import APP_VERSION
 
 APP_NAME = "Adaptive Brightness Webcam"
 AUTOSTART_FLAG = "--autostart"
@@ -47,27 +52,27 @@ WARNING = ("#B36B00", "#FFC76B")
 DANGER = ("#E24C4B", "#FF6961")
 DANGER_HOVER = ("#C43D3C", "#E85C58")
 
-APP_BG = ("#F6F8FE", "#0A111F")
+APP_BG = ("#F4F6FA", "#0B0F14")
 PAGE_BG = APP_BG
-CARD_BG = APP_BG
+CARD_BG = ("#FFFFFF", "#151B23")
 
-CARD_BORDER = ("#D8E2F5", "#243250")
-FIELD_BG = ("#EDF2FB", "#0B1322")
-FIELD_BORDER = ("#C9D6EF", "#2B3C63")
+CARD_BORDER = ("#E2E7EF", "#293340")
+FIELD_BG = ("#F2F4F8", "#1D2631")
+FIELD_BORDER = ("#D9E0EA", "#344252")
 
 TEXT_PRIMARY = ("#0F1828", "#F4F7FF")
-TEXT_SECONDARY = ("#5B6B8A", "#93A3C6")
+TEXT_SECONDARY = ("#5C6678", "#A4AEBC")
 
 SEG_BG = FIELD_BG
-SEG_HOVER = ("#E5EDFF", "#182541")
+SEG_HOVER = ("#E8EEF8", "#273342")
 
-TRACK_OFF = ("#A9B7D2", "#33415E")
+TRACK_OFF = ("#A9B4C5", "#354252")
 
-DISABLED_BG = ("#E6EAF3", "#1B2438")
-DISABLED_TEXT = ("#9AA7BF", "#5F6C88")
-DISABLED_BORDER = ("#D3DBEA", "#2B3854")
+DISABLED_BG = ("#E8EBF0", "#222A34")
+DISABLED_TEXT = ("#8B96A6", "#7C8796")
+DISABLED_BORDER = ("#D4DBE5", "#35404D")
 
-OUTLINE_HOVER = ("#E9F0FF", "#18274A")
+OUTLINE_HOVER = ("#E8EEF8", "#273342")
 SUBTLE_BG = FIELD_BG
 
 try:
@@ -76,6 +81,7 @@ except AttributeError:
     LANCZOS = Image.LANCZOS
 
 _ICON_MASTER = None
+APP_ICON_SIZES = (256, 128, 96, 64, 48, 40, 32, 24, 20, 16)
 
 
 def resolve_sampling_mode(saved_mode: str | None = None) -> str:
@@ -101,8 +107,8 @@ def sampling_mode_description(mode: str) -> str:
     return "Checks on the configured schedule. Battery mode may increase the wait between checks."
 
 
-def get_auto_theme() -> str:
-    return "light" if 6 <= datetime.now().hour < 18 else "dark"
+def _responsive_wraplength(available_width: int, maximum: int) -> int:
+    return max(80, min(maximum, int(available_width) - 12))
 
 
 def get_windows_theme() -> str:
@@ -113,7 +119,7 @@ def get_windows_theme() -> str:
             value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if int(value) == 1 else "dark"
     except Exception:
-        return get_auto_theme()
+        return "light"
 
 
 def enable_windows_enhancements() -> None:
@@ -132,145 +138,106 @@ def enable_windows_enhancements() -> None:
         pass
 
 
+def _surface_color_for(widget):
+    """Find the nearest opaque CustomTkinter surface behind a widget."""
+    while widget is not None:
+        try:
+            color = widget.cget("fg_color")
+        except Exception:
+            color = None
+        if color is not None and color != "transparent":
+            return color
+        widget = getattr(widget, "master", None)
+    return APP_BG
+
+
+class SurfaceLabel(ctk.CTkLabel):
+    """CTkLabel with an explicit background matching its nearest surface."""
+
+    def __init__(self, master=None, **kwargs):
+        kwargs.setdefault("bg_color", _surface_color_for(master))
+        super().__init__(master, **kwargs)
+
+
 # ------------------------------------------------------------
 # High-quality app icon
 # ------------------------------------------------------------
-def _lerp_color(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
-
-def _build_icon_master(size: int = 1024) -> Image.Image:
-    """
-    Build a clean, high-contrast master icon.
-
-    Design choices for taskbar sharpness:
-    - larger ring
-    - larger moon
-    - no tiny stars
-    - strong dark lens behind ring/moon
-    """
-    size = max(256, int(size))
-
-    gradient = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(gradient)
-
-    top = (24, 62, 168)
-    mid = (13, 29, 86)
-    bottom = (6, 11, 34)
-
-    for y in range(size):
-        t = y / max(1, size - 1)
-
-        if t < 0.55:
-            color = _lerp_color(top, mid, t / 0.55)
-        else:
-            color = _lerp_color(mid, bottom, (t - 0.55) / 0.45)
-
-        draw.line((0, y, size - 1, y), fill=color + (255,))
-
-    mask = Image.new("L", (size, size), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    radius = int(size * 0.223)
-
+def _build_icon_master() -> Image.Image:
+    icon_path = Path(__file__).resolve().parent / "assets" / "app_icon.png"
     try:
-        mask_draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
-    except AttributeError:
-        mask_draw.rectangle((0, 0, size - 1, size - 1), fill=255)
+        with Image.open(icon_path) as source:
+            icon = source.convert("RGBA")
+    except OSError as exc:
+        raise RuntimeError(f"Could not load application icon: {icon_path}") from exc
 
-    icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    icon.paste(gradient, (0, 0), mask)
-
-    draw = ImageDraw.Draw(icon)
-
-    # Dark lens for contrast.
-    lens_inset = int(size * 0.145)
-    draw.ellipse(
-        (lens_inset, lens_inset, size - lens_inset, size - lens_inset),
-        fill=(7, 13, 34, 255),
+    visible_alpha = icon.getchannel("A").point(
+        lambda alpha: 255 if alpha >= 16 else 0
     )
+    bounds = visible_alpha.getbbox()
+    if bounds is None:
+        raise RuntimeError(f"Application icon is fully transparent: {icon_path}")
+    icon = icon.crop(bounds)
 
-    # Bright ring.
-    ring_inset = int(size * 0.155)
-    draw.ellipse(
-        (ring_inset, ring_inset, size - ring_inset, size - ring_inset),
-        outline=(150, 210, 255, 255),
-        width=max(3, int(size * 0.055)),
+    side = max(icon.size)
+    padding = max(1, round(side * 0.03))
+    canvas_size = side + padding * 2
+    canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    canvas.alpha_composite(
+        icon,
+        ((canvas_size - icon.width) // 2, (canvas_size - icon.height) // 2),
     )
-
-    # Crescent moon.
-    moon_mask = Image.new("L", (size, size), 0)
-    md = ImageDraw.Draw(moon_mask)
-
-    md.ellipse(
-        (
-            int(size * 0.32),
-            int(size * 0.32),
-            int(size * 0.70),
-            int(size * 0.70),
-        ),
-        fill=255,
-    )
-
-    md.ellipse(
-        (
-            int(size * 0.47),
-            int(size * 0.22),
-            int(size * 0.86),
-            int(size * 0.60),
-        ),
-        fill=0,
-    )
-
-    moon_layer = Image.new("RGBA", (size, size), (255, 205, 105, 255))
-    icon.paste(moon_layer, (0, 0), moon_mask)
-
-    # Small highlight dot.
-    draw = ImageDraw.Draw(icon)
-    draw.ellipse(
-        (
-            int(size * 0.255),
-            int(size * 0.245),
-            int(size * 0.295),
-            int(size * 0.285),
-        ),
-        fill=(215, 238, 255, 205),
-    )
-
-    return icon
+    return canvas
 
 
-def _get_icon_master(size: int = 1024) -> Image.Image:
+def _get_icon_master() -> Image.Image:
     global _ICON_MASTER
     if _ICON_MASTER is None:
-        _ICON_MASTER = _build_icon_master(size)
+        _ICON_MASTER = _build_icon_master()
     return _ICON_MASTER
 
 
 def create_app_icon(size: int = 256) -> Image.Image:
     size = max(16, int(size))
-    return _get_icon_master(1024).resize((size, size), LANCZOS)
+    return _get_icon_master().resize((size, size), LANCZOS)
+
+
+def save_app_icon_ico(path: str | Path) -> Path:
+    """Write high-quality PNG-backed frames for common Windows icon sizes."""
+    target = Path(path)
+    frames = []
+    for size in APP_ICON_SIZES:
+        buffer = io.BytesIO()
+        create_app_icon(size).save(buffer, format="PNG")
+        frames.append((size, buffer.getvalue()))
+
+    offset = 6 + 16 * len(frames)
+    with target.open("wb") as icon_file:
+        icon_file.write(struct.pack("<HHH", 0, 1, len(frames)))
+        for size, data in frames:
+            dimension = 0 if size == 256 else size
+            icon_file.write(
+                struct.pack(
+                    "<BBBBHHII",
+                    dimension,
+                    dimension,
+                    0,
+                    0,
+                    1,
+                    32,
+                    len(data),
+                    offset,
+                )
+            )
+            offset += len(data)
+        for _size, data in frames:
+            icon_file.write(data)
+    return target
 
 
 def save_app_icon() -> Path | None:
     try:
         path = Path(tempfile.gettempdir()) / f"adaptive_brightness_webcam_{os.getpid()}.ico"
-        _get_icon_master(1024).save(
-            path,
-            format="ICO",
-            sizes=[
-                (16, 16),
-                (20, 20),
-                (24, 24),
-                (32, 32),
-                (40, 40),
-                (48, 48),
-                (64, 64),
-                (96, 96),
-                (128, 128),
-                (256, 256),
-            ],
-        )
-        return path
+        return save_app_icon_ico(path)
     except Exception:
         return None
 
@@ -290,6 +257,7 @@ class AutoHideScrollableFrame(ctk.CTkScrollableFrame):
             self._ah_manager = self._ah_scrollbar.winfo_manager() or "grid"
             self._ah_ready = True
             self._hide_scrollbar()
+            self._ah_canvas.configure(takefocus=1)
 
             self._ah_canvas.bind("<Configure>", self._ah_on_configure, add="+")
             self.bind("<Configure>", self._ah_on_configure, add="+")
@@ -347,9 +315,10 @@ class AutoHideScrollableFrame(ctk.CTkScrollableFrame):
 
 
 class BrightnessApp(ctk.CTk):
-    def __init__(self) -> None:
+    def __init__(self, window_request_event=None) -> None:
         super().__init__()
 
+        self.window_request_event = window_request_event
         # Restore persisted preferences before any variable is built,
         # so a restart (including a Windows reboot / autostart launch)
         # comes back exactly as the user left it. Loading never writes,
@@ -357,7 +326,6 @@ class BrightnessApp(ctk.CTk):
         self._saved_settings = app_config.load_settings()
         self._persist_job = None
 
-        self.theme_mode_var = ctk.StringVar(value=self._saved_settings.theme_mode)
         self.current_theme = get_windows_theme()
         ctk.set_appearance_mode(self.current_theme)
 
@@ -383,6 +351,10 @@ class BrightnessApp(ctk.CTk):
         self.worker_generation = 0
         self.testing = False
         self.is_running = False
+        self.update_check_running = False
+        self.update_download_running = False
+        self.pending_release = None
+        self.update_status_var = ctk.StringVar(value="Checking for updates…")
 
         self.tray_icon = None
         self.tray_thread = None
@@ -408,7 +380,6 @@ class BrightnessApp(ctk.CTk):
             self.camera_var,
             self.mode_var,
             self.interval_var,
-            self.theme_mode_var,
             self.close_to_tray_var,
         ):
             self._trace(variable, self._schedule_persist)
@@ -425,8 +396,11 @@ class BrightnessApp(ctk.CTk):
         self.center_window()
 
         self.after(150, self.process_events)
+        if self.window_request_event is not None:
+            self.after(250, self.poll_window_request)
         self.after(500, self.apply_theme)
         self.after(8000, self.theme_tick)
+        self.after(1200, self.check_for_updates)
 
         # Some Windows taskbars only pick the icon reliably after mapping.
         self.after(250, self._apply_window_icon)
@@ -443,36 +417,32 @@ class BrightnessApp(ctk.CTk):
         self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - 16)}")
 
     def _apply_window_icon(self) -> None:
-        icon_ok = False
-
         if getattr(self, "_icon_path", None):
             try:
                 self.update_idletasks()
                 self.iconbitmap(str(self._icon_path))
-                icon_ok = True
             except Exception:
-                icon_ok = False
+                pass
 
             try:
                 self.iconbitmap(bitmap=str(self._icon_path), default=True)
             except Exception:
                 pass
 
-        if not icon_ok:
-            if not self._icon_fallback_images:
-                for size in (16, 24, 32, 48, 64, 128, 256):
-                    try:
-                        self._icon_fallback_images.append(
-                            ImageTk.PhotoImage(create_app_icon(size))
-                        )
-                    except Exception:
-                        pass
-
-            if self._icon_fallback_images:
+        if not self._icon_fallback_images:
+            for size in APP_ICON_SIZES:
                 try:
-                    self.iconphoto(True, *self._icon_fallback_images)
+                    self._icon_fallback_images.append(
+                        ImageTk.PhotoImage(create_app_icon(size))
+                    )
                 except Exception:
                     pass
+
+        if self._icon_fallback_images:
+            try:
+                self.iconphoto(True, *self._icon_fallback_images)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------
     # Safe widget helpers
@@ -494,12 +464,52 @@ class BrightnessApp(ctk.CTk):
             return ctk.CTkFrame(parent, **kwargs)
 
     def _make_ctk_button(self, parent, **kwargs):
+        kwargs.setdefault("bg_color", _surface_color_for(parent))
         try:
-            return ctk.CTkButton(parent, **kwargs)
+            button = ctk.CTkButton(parent, **kwargs)
         except TypeError:
             for key in ("text_color_disabled", "border_color", "corner_radius"):
                 kwargs.pop(key, None)
-            return ctk.CTkButton(parent, **kwargs)
+            button = ctk.CTkButton(parent, **kwargs)
+        self._make_keyboard_activatable(button)
+        return button
+
+    def _make_keyboard_activatable(self, widget, activate=None):
+        activate = activate or getattr(widget, "invoke", None)
+        if not callable(activate):
+            return widget
+
+        targets = (
+            widget,
+            getattr(widget, "_canvas", None),
+            getattr(widget, "_text_label", None),
+            getattr(widget, "_image_label", None),
+        )
+        focus_targets = (
+            (getattr(widget, "_canvas"),)
+            if getattr(widget, "_canvas", None) is not None
+            else (widget,)
+        )
+
+        def activate_from_key(_event):
+            activate()
+            return "break"
+
+        for target in focus_targets:
+            try:
+                target.configure(takefocus=1)
+            except Exception:
+                pass
+
+        for target in targets:
+            if target is not None:
+                try:
+                    target.bind("<Return>", activate_from_key, add="+")
+                    target.bind("<space>", activate_from_key, add="+")
+                except Exception:
+                    continue
+
+        return widget
 
     def _safe_configure(self, widget, **kwargs):
         try:
@@ -558,6 +568,7 @@ class BrightnessApp(ctk.CTk):
             text="",
             variable=variable,
             command=command,
+            bg_color=_surface_color_for(parent),
             width=54,
             height=30,
             corner_radius=17,
@@ -568,7 +579,7 @@ class BrightnessApp(ctk.CTk):
         )
 
         try:
-            return ctk.CTkSwitch(
+            switch = ctk.CTkSwitch(
                 parent,
                 border_width=1,
                 border_color=("#98A9CB", "#46587F"),
@@ -576,45 +587,73 @@ class BrightnessApp(ctk.CTk):
             )
         except TypeError:
             try:
-                return ctk.CTkSwitch(parent, **base)
+                switch = ctk.CTkSwitch(parent, **base)
             except TypeError:
                 base.pop("corner_radius", None)
-                return ctk.CTkSwitch(parent, **base)
+                switch = ctk.CTkSwitch(parent, **base)
+
+        toggle = getattr(switch, "toggle", None)
+        if callable(toggle):
+            self._make_keyboard_activatable(switch, toggle)
+        return switch
 
     def ios_section_title(self, parent, text):
-        ctk.CTkLabel(
+        SurfaceLabel(
             parent,
             text=text.upper(),
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 11, "bold"),
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w", pady=(0, 8))
 
     def ios_hint(self, parent, text):
-        label = ctk.CTkLabel(
+        label = SurfaceLabel(
             parent,
             text=text,
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
             wraplength=520,
             justify="left",
         )
-        label.pack(anchor="w", pady=(6, 0))
+        self._fit_label_wrap(label, 520)
+        label.pack(fill="x", pady=(6, 0))
+        return label
+
+    def _fit_label_wrap(self, label, maximum):
+        label.configure(anchor="w", justify="left")
+
+        def fit_height():
+            requested_height = label._label.winfo_reqheight()
+            height = max(28, label._reverse_widget_scaling(requested_height))
+            if height != label.cget("height"):
+                label.configure(height=height)
+
+        def resize(_event=None):
+            width = label.winfo_width()
+            if width > 1:
+                logical_width = label._reverse_widget_scaling(width)
+                wraplength = _responsive_wraplength(logical_width, maximum)
+                if wraplength != label.cget("wraplength"):
+                    label.configure(wraplength=wraplength)
+                label.after_idle(fit_height)
+
+        label.bind("<Configure>", resize, add="+")
+        label.after_idle(resize)
         return label
 
     def ios_divider(self, parent):
         self.make_frame(
             parent,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             height=1,
             fg_color=CARD_BORDER,
         ).pack(fill="x", pady=18)
 
     def ios_row(self, parent, label=None):
-        row = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        row = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         row.pack(fill="x", pady=(0, 8))
 
         if label:
-            ctk.CTkLabel(
+            SurfaceLabel(
                 row,
                 text=label,
                 font=("Segoe UI", 11, "bold"),
@@ -624,13 +663,13 @@ class BrightnessApp(ctk.CTk):
         return row
 
     def ios_switch_row(self, parent, title, subtitle, variable, command=None):
-        row = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        row = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         row.pack(fill="x", pady=(0, 12))
 
-        left = self.make_frame(row, bg_color=APP_BG, fg_color="transparent")
+        left = self.make_frame(row, bg_color=CARD_BG, fg_color="transparent")
         left.pack(side="left", fill="x", expand=True)
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             left,
             text=title,
             font=("Segoe UI", 11, "bold"),
@@ -638,10 +677,10 @@ class BrightnessApp(ctk.CTk):
         ).pack(anchor="w")
 
         if subtitle:
-            ctk.CTkLabel(
+            SurfaceLabel(
                 left,
                 text=subtitle,
-                font=("Segoe UI", 9),
+                font=("Segoe UI", 11),
                 text_color=TEXT_SECONDARY,
             ).pack(anchor="w", pady=(2, 0))
 
@@ -651,7 +690,7 @@ class BrightnessApp(ctk.CTk):
     def ios_segmented(self, parent, values, variable, command=None, width=None, height=40):
         frame = self.make_frame(
             parent,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             corner_radius=14,
             fg_color=SEG_BG,
             border_width=1,
@@ -698,7 +737,7 @@ class BrightnessApp(ctk.CTk):
                 fg_color="transparent",
                 hover_color=SEG_HOVER,
                 text_color=TEXT_SECONDARY,
-                font=("Segoe UI", 10, "bold"),
+                font=("Segoe UI", 11, "bold"),
                 command=lambda v=value: select(v),
             )
             btn.grid(row=0, column=i, sticky="nsew", padx=3, pady=3)
@@ -728,23 +767,23 @@ class BrightnessApp(ctk.CTk):
         )
         self._header_icon = header_icon
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             header,
             image=header_icon,
             text="",
         ).grid(row=0, column=0, rowspan=2, padx=(0, 18))
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             header,
             text="Adaptive Brightness",
             font=("Segoe UI", 28, "bold"),
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=1, sticky="w")
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             header,
-            text="Night-sky ambient sensing, tuned for your display",
-            font=("Segoe UI", 10),
+            text="Automatically adjusts your screen to the light around you",
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
         ).grid(row=1, column=1, sticky="w", pady=(4, 0))
 
@@ -752,7 +791,7 @@ class BrightnessApp(ctk.CTk):
         self.status_card = self.make_frame(
             self,
             bg_color=APP_BG,
-            corner_radius=30,
+            corner_radius=24,
             border_width=1,
             fg_color=CARD_BG,
             border_color=CARD_BORDER,
@@ -767,7 +806,8 @@ class BrightnessApp(ctk.CTk):
                 fg_color=APP_BG,
                 corner_radius=0,
                 bg_color=APP_BG,
-                scrollbar_fg_color="transparent",
+                scrollbar_width=16,
+                scrollbar_fg_color=FIELD_BG,
                 scrollbar_button_color=CARD_BORDER,
                 scrollbar_button_hover_color=ACCENT,
             )
@@ -783,6 +823,30 @@ class BrightnessApp(ctk.CTk):
                 scroll = AutoHideScrollableFrame(self, fg_color=APP_BG)
 
         scroll.grid(row=2, column=0, sticky="nsew", padx=0, pady=0)
+        self._scroll_frame = scroll
+        self._scroll_canvas = getattr(scroll, "_parent_canvas", None)
+        if self._scroll_canvas is not None:
+            self._scroll_canvas.configure(takefocus=1)
+        self.bind("<Next>", lambda event: self._scroll_page(event, 1), add="+")
+        self.bind("<Prior>", lambda event: self._scroll_page(event, -1), add="+")
+        self.bind(
+            "<Control-Shift-space>",
+            lambda event: self._dispatch_shortcut(event, self.toggle_running),
+            add="+",
+        )
+        self.bind(
+            "<Control-Shift-t>",
+            lambda event: self._dispatch_shortcut(event, self.test_once),
+            add="+",
+        )
+        for camera_index in range(6):
+            self.bind(
+                f"<Control-Alt-Key-{camera_index + 1}>",
+                lambda event, value=camera_index: self._dispatch_shortcut(
+                    event, lambda: self.camera_var.set(str(value))
+                ),
+                add="+",
+            )
 
         content = self.make_frame(scroll, bg_color=APP_BG, fg_color="transparent")
         content.pack(fill="both", expand=True)
@@ -797,7 +861,7 @@ class BrightnessApp(ctk.CTk):
         settings = self.make_frame(
             inner,
             bg_color=APP_BG,
-            corner_radius=30,
+            corner_radius=24,
             border_width=1,
             fg_color=CARD_BG,
             border_color=CARD_BORDER,
@@ -807,7 +871,7 @@ class BrightnessApp(ctk.CTk):
         stats = self.make_frame(
             inner,
             bg_color=APP_BG,
-            corner_radius=30,
+            corner_radius=24,
             border_width=1,
             fg_color=CARD_BG,
             border_color=CARD_BORDER,
@@ -822,46 +886,43 @@ class BrightnessApp(ctk.CTk):
         footer.grid(row=3, column=0, sticky="ew", padx=30, pady=(10, 26))
         footer.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             footer,
             text="Privacy first — no images are stored or uploaded",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
         ).grid(row=0, column=0, sticky="w")
 
-        self.toast = ctk.CTkLabel(
+        SurfaceLabel(
+            footer,
+            text="Keyboard: Tab/Enter · PgUp/PgDn · Ctrl+Shift+Space run · Ctrl+Shift+T test",
+            font=("Segoe UI", 10),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=2, sticky="e")
+
+        self.toast = SurfaceLabel(
             footer,
             text="",
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 11, "bold"),
             text_color=ACCENT_TEXT,
         )
         self.toast.grid(row=0, column=1, sticky="w", padx=18)
-
-        self.test_btn = self.ui_button(
-            footer,
-            "Test camera",
-            self.test_once,
-            kind="outline",
-            width=160,
-            height=46,
-        )
-        self.test_btn.grid(row=0, column=2, sticky="e")
 
         refresh = getattr(scroll, "_ah_refresh", None)
         if callable(refresh):
             self.after(180, refresh)
 
     def build_status(self, parent) -> None:
-        inner = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        inner = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         inner.pack(fill="x", padx=28, pady=26)
 
-        left = self.make_frame(inner, bg_color=APP_BG, fg_color="transparent")
+        left = self.make_frame(inner, bg_color=CARD_BG, fg_color="transparent")
         left.pack(side="left", fill="x", expand=True)
 
-        row = self.make_frame(left, bg_color=APP_BG, fg_color="transparent")
+        row = self.make_frame(left, bg_color=CARD_BG, fg_color="transparent")
         row.pack(anchor="w")
 
-        self.status_dot = ctk.CTkLabel(
+        self.status_dot = SurfaceLabel(
             row,
             text="●",
             font=("Segoe UI", 18),
@@ -869,7 +930,7 @@ class BrightnessApp(ctk.CTk):
         )
         self.status_dot.pack(side="left", padx=(0, 12))
 
-        self.status_label = ctk.CTkLabel(
+        self.status_label = SurfaceLabel(
             row,
             text="Ready to start",
             font=("Segoe UI", 18, "bold"),
@@ -877,15 +938,15 @@ class BrightnessApp(ctk.CTk):
         )
         self.status_label.pack(side="left")
 
-        self.status_sub = ctk.CTkLabel(
+        self.status_sub = SurfaceLabel(
             left,
             text="Start automation to adjust brightness automatically.",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
         )
         self.status_sub.pack(anchor="w", pady=(6, 0))
 
-        buttons = self.make_frame(inner, bg_color=APP_BG, fg_color="transparent")
+        buttons = self.make_frame(inner, bg_color=CARD_BG, fg_color="transparent")
         buttons.pack(side="right")
 
         self.start_btn = self.ui_button(
@@ -965,32 +1026,53 @@ class BrightnessApp(ctk.CTk):
                 border_color=DISABLED_BORDER,
             )
 
+    def _scroll_page(self, event, direction):
+        widget_class = ""
+        try:
+            widget_class = event.widget.winfo_class().lower()
+        except Exception:
+            pass
+        if any(name in widget_class for name in ("entry", "text", "spinbox")):
+            return None
+        if self._scroll_canvas is not None:
+            self._scroll_canvas.yview_scroll(direction, "pages")
+            return "break"
+        return None
+
+    def _dispatch_shortcut(self, event, callback):
+        widget = getattr(event, "widget", None)
+        editable = getattr(self, "interval_entry", None)
+        if widget is editable or widget is getattr(editable, "_entry", None):
+            return None
+        callback()
+        return "break"
+
     def card_header(self, parent, title, subtitle):
-        ctk.CTkLabel(
+        SurfaceLabel(
             parent,
             text=title,
             font=("Segoe UI", 19, "bold"),
             text_color=TEXT_PRIMARY,
         ).pack(anchor="w")
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             parent,
             text=subtitle,
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w", pady=(5, 0))
 
     def build_settings(self, parent) -> None:
-        body = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        body = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=26, pady=26)
 
         self.card_header(
             body,
             "Settings",
-            "Camera, interval, appearance, startup, and tray behavior.",
+            "Camera, interval, startup, tray behavior, and software updates.",
         )
 
-        container = self.make_frame(body, bg_color=APP_BG, fg_color="transparent")
+        container = self.make_frame(body, bg_color=CARD_BG, fg_color="transparent")
         container.pack(fill="both", expand=True, pady=(20, 0))
 
         # Camera
@@ -998,10 +1080,10 @@ class BrightnessApp(ctk.CTk):
 
         cam_row = self.ios_row(container, "Webcam source")
 
-        self.camera_value_label = ctk.CTkLabel(
+        self.camera_value_label = SurfaceLabel(
             cam_row,
             text=f"Camera {self.camera_var.get()}",
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 11, "bold"),
             text_color=ACCENT_TEXT,
         )
         self.camera_value_label.pack(side="right")
@@ -1014,6 +1096,21 @@ class BrightnessApp(ctk.CTk):
             container,
             "0 is usually the built-in webcam. The camera wakes only for each brief check and turns off in between.",
         )
+        camera_actions = self.make_frame(
+            container,
+            bg_color=CARD_BG,
+            fg_color="transparent",
+        )
+        camera_actions.pack(fill="x", pady=(10, 0))
+        self.test_btn = self.ui_button(
+            camera_actions,
+            "Test camera",
+            self.test_once,
+            kind="outline",
+            width=160,
+            height=42,
+        )
+        self.test_btn.pack(side="right")
         self.ios_divider(container)
 
         # Sampling mode
@@ -1031,7 +1128,7 @@ class BrightnessApp(ctk.CTk):
         self.mode_hint.configure(textvariable=self.mode_hint_var)
         self.sampling_settings_container = self.make_frame(
             container,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             fg_color="transparent",
         )
         self.sampling_settings_container.pack(fill="x", pady=(8, 0))
@@ -1039,7 +1136,7 @@ class BrightnessApp(ctk.CTk):
         # Fixed interval
         self.fixed_settings = self.make_frame(
             self.sampling_settings_container,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             fg_color="transparent",
         )
         self.fixed_settings.pack(fill="x")
@@ -1067,7 +1164,7 @@ class BrightnessApp(ctk.CTk):
         )
         self.adaptive_settings = self.make_frame(
             self.sampling_settings_container,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             fg_color="transparent",
         )
         self.adaptive_settings.pack(fill="x")
@@ -1081,26 +1178,6 @@ class BrightnessApp(ctk.CTk):
             "interval is shown under Live readings.",
         )
         self._refresh_sampling_mode()
-        self.ios_divider(container)
-
-        # Appearance
-        self.ios_section_title(container, "Appearance")
-        theme_row = self.ios_row(container, "App theme")
-
-        theme_seg = self.ios_segmented(
-            theme_row,
-            ["Auto", "Windows"],
-            self.theme_mode_var,
-            command=self.on_theme_mode,
-            width=230,
-            height=40,
-        )
-        theme_seg.pack(side="right")
-
-        self.ios_hint(
-            container,
-            "Auto follows day/night. Windows follows the system theme.",
-        )
         self.ios_divider(container)
 
         # Behavior
@@ -1121,9 +1198,44 @@ class BrightnessApp(ctk.CTk):
             self.close_to_tray_var,
         )
 
+        self.ios_divider(container)
+
+        # Updates
+        self.ios_section_title(container, "Software updates")
+        update_row = self.make_frame(
+            container,
+            bg_color=CARD_BG,
+            fg_color="transparent",
+        )
+        update_row.pack(fill="x", pady=(0, 8))
+        self.update_status_label = SurfaceLabel(
+            update_row,
+            textvariable=self.update_status_var,
+            font=("Segoe UI", 11),
+            text_color=TEXT_SECONDARY,
+            justify="left",
+            wraplength=360,
+        )
+        self._fit_label_wrap(self.update_status_label, 360)
+        self.update_status_label.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.update_button = self.ui_button(
+            update_row,
+            "Check now",
+            command=self.check_for_updates,
+            width=150,
+            height=42,
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.update_button.pack(side="right")
+        self.ios_hint(
+            container,
+            "Checks GitHub Releases over HTTPS. Downloads are verified before installation.",
+        )
+        self.ios_divider(container)
+
         note = self.make_frame(
             body,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             corner_radius=16,
             fg_color=FIELD_BG,
             border_width=1,
@@ -1131,14 +1243,16 @@ class BrightnessApp(ctk.CTk):
         )
         note.pack(fill="x", side="bottom", pady=(18, 0))
 
-        ctk.CTkLabel(
+        privacy_note = SurfaceLabel(
             note,
             text="No frames are saved or uploaded. The camera is active only during each brief check.",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
             wraplength=480,
             justify="left",
-        ).pack(anchor="w", padx=16, pady=12)
+        )
+        self._fit_label_wrap(privacy_note, 520)
+        privacy_note.pack(fill="x", padx=16, pady=12)
 
     def _update_camera_badge(self, *_args):
         try:
@@ -1177,7 +1291,6 @@ class BrightnessApp(ctk.CTk):
             camera_index=camera_index,
             sampling_mode=resolve_sampling_mode(self.mode_var.get()),
             fixed_interval=fixed_interval,
-            theme_mode=self.theme_mode_var.get(),
             close_to_tray=bool(self.close_to_tray_var.get()),
         )
 
@@ -1209,7 +1322,7 @@ class BrightnessApp(ctk.CTk):
 
     def build_camera_chips(self, parent):
         """iOS-like selectable camera grid instead of a dropdown."""
-        grid = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        grid = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         grid.pack(fill="x", pady=(10, 0))
 
         for col in range(3):
@@ -1225,7 +1338,7 @@ class BrightnessApp(ctk.CTk):
                 text=f"Camera {index}",
                 height=50,
                 corner_radius=16,
-                font=("Segoe UI", 10, "bold"),
+                font=("Segoe UI", 11, "bold"),
                 command=lambda i=index: self.camera_var.set(str(i)),
             )
             chip.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
@@ -1261,7 +1374,7 @@ class BrightnessApp(ctk.CTk):
         refresh()
 
     def build_stats(self, parent) -> None:
-        body = self.make_frame(parent, bg_color=APP_BG, fg_color="transparent")
+        body = self.make_frame(parent, bg_color=CARD_BG, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=26, pady=26)
 
         self.card_header(
@@ -1270,7 +1383,7 @@ class BrightnessApp(ctk.CTk):
             "Latest light estimate and target brightness.",
         )
 
-        content = self.make_frame(body, bg_color=APP_BG, fg_color="transparent")
+        content = self.make_frame(body, bg_color=CARD_BG, fg_color="transparent")
         content.pack(fill="both", expand=True, pady=(20, 0))
 
         self.metric_card(content, "Ambient light", self.last_value_var, "camera value")
@@ -1289,14 +1402,14 @@ class BrightnessApp(ctk.CTk):
         meta = self.make_frame(target, bg_color=FIELD_BG, fg_color="transparent")
         meta.pack(fill="x", pady=(12, 0))
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             meta,
             text="LAST UPDATE",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 10, "bold"),
             text_color=TEXT_SECONDARY,
         ).pack(side="left")
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             meta,
             textvariable=self.last_update_var,
             font=("Segoe UI", 12, "bold"),
@@ -1309,7 +1422,7 @@ class BrightnessApp(ctk.CTk):
 
         tip = self.make_frame(
             body,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             corner_radius=16,
             fg_color=FIELD_BG,
             border_width=1,
@@ -1317,19 +1430,21 @@ class BrightnessApp(ctk.CTk):
         )
         tip.pack(fill="x", side="bottom", pady=(18, 0))
 
-        ctk.CTkLabel(
+        tip_label = SurfaceLabel(
             tip,
             text="Keep the webcam uncovered and facing the room for best results.",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             text_color=TEXT_SECONDARY,
             wraplength=320,
             justify="left",
-        ).pack(anchor="w", padx=16, pady=12)
+        )
+        self._fit_label_wrap(tip_label, 520)
+        tip_label.pack(fill="x", padx=16, pady=12)
 
     def metric_card(self, parent, title, variable, unit):
         card = self.make_frame(
             parent,
-            bg_color=APP_BG,
+            bg_color=CARD_BG,
             corner_radius=20,
             fg_color=FIELD_BG,
             border_width=1,
@@ -1340,29 +1455,33 @@ class BrightnessApp(ctk.CTk):
         inner = self.make_frame(card, bg_color=FIELD_BG, fg_color="transparent")
         inner.pack(fill="x", padx=20, pady=18)
 
-        ctk.CTkLabel(
+        SurfaceLabel(
             inner,
             text=title.upper(),
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 10, "bold"),
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w")
 
-        row = self.make_frame(inner, bg_color=FIELD_BG, fg_color="transparent")
-        row.pack(fill="x", pady=(8, 0))
-
-        ctk.CTkLabel(
-            row,
+        value_label = SurfaceLabel(
+            inner,
             textvariable=variable,
-            font=("Segoe UI", 30, "bold"),
+            font=("Segoe UI", 20, "bold"),
             text_color=TEXT_PRIMARY,
-        ).pack(side="left")
+            anchor="w",
+            justify="left",
+            wraplength=520,
+        )
+        self._fit_label_wrap(value_label, 520)
+        value_label.pack(fill="x", pady=(8, 0))
 
-        ctk.CTkLabel(
-            row,
-            text=unit,
-            font=("Segoe UI", 10),
-            text_color=TEXT_SECONDARY,
-        ).pack(side="left", padx=12, pady=(12, 0))
+        if unit:
+            SurfaceLabel(
+                inner,
+                text=unit,
+                font=("Segoe UI", 11),
+                text_color=TEXT_SECONDARY,
+                anchor="w",
+            ).pack(anchor="w", pady=(4, 0))
 
         return inner
 
@@ -1499,12 +1618,7 @@ class BrightnessApp(ctk.CTk):
         self.apply_theme()
         self.after(8000, self.theme_tick)
 
-    def on_theme_mode(self, _value: str) -> None:
-        self.apply_theme()
-
     def detect_theme(self) -> str:
-        if self.theme_mode_var.get() == "Auto":
-            return get_auto_theme()
         return get_windows_theme()
 
     # ------------------------------------------------------------
@@ -1852,6 +1966,32 @@ class BrightnessApp(ctk.CTk):
                 elif kind == "status":
                     self.set_status(*payload)
 
+                elif kind == "update_check_complete":
+                    self._show_update_result(payload)
+
+                elif kind == "update_check_failed":
+                    self.update_check_running = False
+                    self.update_status_var.set(f"Update check failed: {payload}")
+                    self.update_button.configure(
+                        text="Check again",
+                        command=self.check_for_updates,
+                        state="normal",
+                    )
+
+                elif kind == "update_download_complete":
+                    release, target, downloaded = payload
+                    self.update_download_running = False
+                    self._install_downloaded_update(release, target, downloaded)
+
+                elif kind == "update_download_failed":
+                    self.update_download_running = False
+                    self.update_status_var.set(f"Update download failed: {payload}")
+                    self.update_button.configure(
+                        text="Try again",
+                        command=self.download_update,
+                        state="normal",
+                    )
+
                 elif kind == "test_done":
                     value, target = payload
 
@@ -1892,6 +2032,111 @@ class BrightnessApp(ctk.CTk):
             pass
 
         self.after(150, self.process_events)
+
+    def check_for_updates(self) -> None:
+        if self.update_check_running:
+            return
+        self.update_check_running = True
+        self.update_status_var.set("Checking GitHub Releases…")
+        self.update_button.configure(text="Checking…", state="disabled")
+        threading.Thread(target=self._check_updates_worker, daemon=True).start()
+
+    def _check_updates_worker(self) -> None:
+        try:
+            release = app_updates.fetch_latest_release()
+        except Exception as exc:
+            logging.exception("GitHub release check failed")
+            self.events.put(("update_check_failed", str(exc)))
+        else:
+            self.events.put(("update_check_complete", release))
+
+    def _show_update_result(self, release) -> None:
+        self.update_check_running = False
+        self.pending_release = release
+        if release is None:
+            self.update_status_var.set(f"You're up to date (v{APP_VERSION}).")
+            self.update_button.configure(
+                text="Check again",
+                command=self.check_for_updates,
+                state="normal",
+            )
+        elif getattr(sys, "frozen", False):
+            self.update_status_var.set(
+                f"Version {release.version} is available."
+            )
+            self.update_button.configure(
+                text=f"Download and install v{release.version}",
+                command=self.download_update,
+                state="normal",
+            )
+        else:
+            self.update_status_var.set(
+                f"Version {release.version} is available from GitHub."
+            )
+            self.update_button.configure(
+                text=f"View v{release.version}",
+                command=lambda: self.open_release_page(release),
+                state="normal",
+            )
+
+    def open_release_page(self, release) -> None:
+        try:
+            webbrowser.open(release.release_url)
+        except Exception as exc:
+            self.update_status_var.set(f"Could not open release page: {exc}")
+
+    def download_update(self) -> None:
+        release = self.pending_release
+        if release is None or self.update_download_running:
+            return
+        if not getattr(sys, "frozen", False):
+            self.open_release_page(release)
+            return
+
+        target = Path(sys.executable).resolve()
+        self.update_download_running = True
+        self.update_status_var.set(f"Downloading and verifying v{release.version}…")
+        self.update_button.configure(text="Downloading…", state="disabled")
+        threading.Thread(
+            target=self._download_update_worker,
+            args=(release, target),
+            daemon=True,
+        ).start()
+
+    def _download_update_worker(self, release, target: Path) -> None:
+        try:
+            downloaded = app_updates.download_verified_update(release, target)
+        except Exception as exc:
+            logging.exception("Update download failed")
+            self.events.put(("update_download_failed", str(exc)))
+        else:
+            self.events.put(
+                ("update_download_complete", (release, target, downloaded))
+            )
+
+    def _install_downloaded_update(self, release, target: Path, downloaded: Path) -> None:
+        try:
+            app_updates.launch_update_helper(
+                target,
+                downloaded,
+                os.getpid(),
+                parent_process_id=os.getppid(),
+                autostart=AUTOSTART_FLAG in sys.argv,
+            )
+        except app_updates.UpdateError as exc:
+            downloaded.unlink(missing_ok=True)
+            self.update_status_var.set(f"Could not start update: {exc}")
+            self.update_button.configure(
+                text="Try again",
+                command=self.download_update,
+                state="normal",
+            )
+            return
+
+        self.update_status_var.set(
+            f"Installing v{release.version}; the app will restart shortly."
+        )
+        self.quit_app()
 
     # ------------------------------------------------------------
     # Startup / tray
@@ -2006,21 +2251,33 @@ class BrightnessApp(ctk.CTk):
         if self.tray_icon is not None:
             self.withdraw()
 
+    def poll_window_request(self):
+        try:
+            if app_updates.single_instance_window_requested(
+                self.window_request_event
+            ):
+                self.show_window()
+        except OSError:
+            logging.exception("Could not check for a request to show the app window")
+            self.window_request_event = None
+            return
+        if not self.stop_event.is_set():
+            self.after(250, self.poll_window_request)
+
     def show_window(self):
         self.deiconify()
         self.lift()
         self.focus_force()
 
     def quit_app(self):
-        self.close_to_tray_var.set(False)
-        self.on_close()
+        self.on_close(force=True)
 
-    def on_close(self):
+    def on_close(self, force=False):
         try:
             self._persist_settings()
         except Exception:
             pass
-        if self.close_to_tray_var.get() and self.tray_icon is not None:
+        if not force and self.close_to_tray_var.get() and self.tray_icon is not None:
             self.withdraw()
             return
 
@@ -2044,10 +2301,25 @@ class BrightnessApp(ctk.CTk):
 
 
 def main():
+    if not app_updates.acquire_single_instance():
+        if not app_updates.request_existing_instance_window():
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"{APP_NAME} is already running.",
+                APP_NAME,
+                0x40,
+            )
+        return
+
     enable_windows_enhancements()
     ctk.set_default_color_theme("blue")
 
-    app = BrightnessApp()
+    try:
+        window_request_event = app_updates.create_single_instance_window_event()
+    except OSError:
+        logging.exception("Could not create the single-instance window event")
+        window_request_event = None
+    app = BrightnessApp(window_request_event)
 
     if AUTOSTART_FLAG in sys.argv:
         app.withdraw()
